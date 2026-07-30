@@ -1,0 +1,41 @@
+#codex
+.agents
+.idea
+
+#后端产物
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go 特定
+vendor/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# 二进制输出目录（如果你的 Makefile 用了 bin/）
+bin/
+
+# 临时文件
+/tmp/
+*.log
+
+# 环境配置（永远不要提交真实密钥）
+.env
+.env.local
+.env.production
+*.env
+
+# 数据库迁移缓存（如果有）
+migrations/*_bak/
+
+# IDE
+.idea/
+.vscode/
+*.iml
