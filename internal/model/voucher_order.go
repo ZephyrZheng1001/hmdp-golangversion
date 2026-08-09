@@ -3,7 +3,7 @@ package model
 import "time"
 
 type VoucherOrder struct {
-	ID         int64      `gorm:"primaryKey" json:"id"`
+	ID         int64      `gorm:"primaryKey;autoIncrement" json:"id"`
 	UserID     int64      `json:"userId"`
 	VoucherID  int64      `json:"voucherId"`
 	PayType    int        `gorm:"default:1" json:"payType"`

@@ -5,6 +5,7 @@ import (
 	"gin_study/internal/model"
 	"gin_study/internal/utils"
 	"strconv"
+	"sync"
 
 	"github.com/bytedance/gopkg/util/logger"
 	"github.com/go-redis/redis/v8"
@@ -18,20 +19,17 @@ type Services struct {
 	Voucher  *VoucherService
 	Blog     *BlogService
 	Cache    *utils.CacheUtil
-	IDWorker *utils.RedisIdWorker
 }
 
 func New(db *gorm.DB, rdb *redis.Client) *Services {
 	cache := utils.NewCacheUtil(rdb)
-	idWorker := utils.NewRedisIdWorker(rdb)
 	return &Services{
 		User:     &UserService{db: db, cache: cache},
 		Shop:     &ShopService{db: db, cache: cache},
 		ShopType: &ShopTypeService{db: db, cache: cache},
-		Voucher:  &VoucherService{db: db, idWorker: idWorker, rdb: rdb},
+		Voucher:  &VoucherService{db: db, rdb: rdb, locks: sync.Map{}},
 		Blog:     &BlogService{db: db},
 		Cache:    cache,
-		IDWorker: idWorker,
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"gin_study/internal/dto"
 	"gin_study/internal/middleware"
 	"gin_study/internal/model"
+	"gin_study/internal/service"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -62,7 +63,7 @@ func (h *Handler) SeckillVoucher(c *gin.Context) {
 		return
 	}
 
-	orderID, err := h.services.Voucher.SeckillVoucher(c.Request.Context(), user.ID, voucherID)
+	orderID, err := h.services.Voucher.SeckillVoucher(service.WithLockID(c.Request.Context()), user.ID, voucherID)
 	if err != nil {
 		serverError(c, err)
 		return
