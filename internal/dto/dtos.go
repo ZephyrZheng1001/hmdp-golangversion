@@ -4,7 +4,6 @@ type Result struct {
 	Success  bool   `json:"success"`
 	ErrorMsg string `json:"errorMsg,omitempty"`
 	Data     any    `json:"data,omitempty"`
-	Total    *int64 `json:"total,omitempty"`
 }
 
 func OK() Result {
@@ -13,10 +12,6 @@ func OK() Result {
 
 func OKWithData(data any) Result {
 	return Result{Success: true, Data: data}
-}
-
-func OKWithList(data any, total int64) Result {
-	return Result{Success: true, Data: data, Total: &total}
 }
 
 func Fail(message string) Result {
@@ -30,7 +25,12 @@ type UserDTO struct {
 }
 
 type LoginFormDTO struct {
-	Phone    string `json:"phone"`
-	Code     string `json:"code"`
-	Password string `json:"password"`
+	Phone string `json:"phone"`
+	Code  string `json:"code"`
+}
+
+// ScrollResult 滚动分页查询结果（关注推送收件箱）
+type ScrollResult struct {
+	List    any   `json:"list"`
+	MinTime int64 `json:"minTime"`
 }

@@ -1,4 +1,4 @@
-﻿package utils
+package utils
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 
 	"github.com/go-redis/redis/v8"
 )
+
+var _ = redis.Nil // ensure import
 
 // CacheUtil 基于 Redis 的缓存工具类，封装了逻辑过期、互斥锁、基础 KV 等常用操作。
 type CacheUtil struct {
@@ -180,4 +182,42 @@ func (c *CacheUtil) HMSet(ctx context.Context, key string, values map[string]any
 // HGetAll 获取 Hash 所有字段。
 func (c *CacheUtil) HGetAll(ctx context.Context, key string) (map[string]string, error) {
 	return c.client.HGetAll(ctx, key).Result()
+}
+
+// ============================ ZSet 操作 ============================
+
+// ZAdd 添加元素到有序集合，score 用于排序。
+func (c *CacheUtil) ZAdd(ctx context.Context, key string, member string, score float64) error {
+	return c.client.ZAdd(ctx, key, &redis.Z{Score: score, Member: member}).Err()
+}
+
+// ZRem 从有序集合中移除元素。
+func (c *CacheUtil) ZRem(ctx context.Context, key string, member string) error {
+	return c.client.ZRem(ctx, key, member).Err()
+}
+
+// ZScore 获取元素的 score，返回 nil 表示不存在。
+func (c *CacheUtil) ZScore(ctx context.Context, key string, member string) (float64, error) {
+	score, err := c.client.ZScore(ctx, key, member).Result()
+	if err == redis.Nil {
+		return 0, nil
+	}
+	return score, err
+}
+
+// ZRevRangeWithScores 按 score 从高到低获取指定区间的元素。
+func (c *CacheUtil) ZRevRangeWithScores(ctx context.Context, key string, start, stop int64) ([]redis.Z, error) {
+	return c.client.ZRevRangeWithScores(ctx, key, start, stop).Result()
+}
+
+// ============================ Bitmap 操作 ============================
+
+// SetBit 设置位图中指定位的值。
+func (c *CacheUtil) SetBit(ctx context.Context, key string, offset int64, value int) error {
+	return c.client.SetBit(ctx, key, offset, value).Err()
+}
+
+// BitField 执行 BITFIELD 命令，返回各子命令的结果。
+func (c *CacheUtil) BitField(ctx context.Context, key string, args ...interface{}) ([]int64, error) {
+	return c.client.BitField(ctx, key, args...).Result()
 }

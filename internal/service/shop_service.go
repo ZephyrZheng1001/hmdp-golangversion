@@ -1,4 +1,4 @@
-﻿package service
+package service
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bytedance/gopkg/util/logger"
+	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
@@ -19,7 +19,10 @@ type ShopService struct {
 	cache *utils.CacheUtil
 }
 
-const shopLogicalExpire = 30 * time.Minute
+const (
+	shopLogicalExpire   = 30 * time.Minute
+	shopGeoRadiusMeters = 5000 // 附近商铺查询半径（米）
+)
 
 // queryShopAndCache 缓存未命中时，查询数据库并用逻辑过期方式写入缓存
 func (s *ShopService) queryShopAndCache(ctx context.Context, id int64) (*model.Shop, error) {
@@ -113,11 +116,33 @@ func (s *ShopService) ByID(ctx context.Context, id int64) (*model.Shop, error) {
 	return &shop, nil
 }
 
+// invalidateShopGeo 删除指定类型的商铺 GEO 缓存，下次查询时会重新预热最新数据
+func (s *ShopService) invalidateShopGeo(ctx context.Context, typeID *int64) {
+	if typeID == nil {
+		return
+	}
+	key := utils.ShopGeoKeyPrefix + strconv.FormatInt(*typeID, 10)
+	if err := s.cache.Del(ctx, key); err != nil {
+		utils.Log.Warn("删除商铺GEO缓存失败", "typeId", *typeID, "err", err)
+	}
+}
+
 func (s *ShopService) Create(ctx context.Context, shop *model.Shop) error {
-	return s.db.WithContext(ctx).Create(shop).Error
+	if err := s.db.WithContext(ctx).Create(shop).Error; err != nil {
+		return err
+	}
+	s.invalidateShopGeo(ctx, shop.TypeID)
+	return nil
 }
 
 func (s *ShopService) Update(ctx context.Context, shop *model.Shop) error {
+	// 先查旧类型，处理「换类型」场景下的 GEO 失效
+	var old model.Shop
+	oldTypeID := shop.TypeID
+	if err := s.db.WithContext(ctx).Select("type_id").First(&old, shop.ID).Error; err == nil {
+		oldTypeID = old.TypeID
+	}
+
 	result := s.db.WithContext(ctx).
 		Model(&model.Shop{}).
 		Where("id = ?", shop.ID).
@@ -128,22 +153,127 @@ func (s *ShopService) Update(ctx context.Context, shop *model.Shop) error {
 	if result.RowsAffected == 0 {
 		return errors.New("未找到要更新的记录")
 	}
-	// 删除缓存
+	// 删除店铺详情缓存
 	cacheKey := utils.CacheShopKeyPrefix + strconv.FormatInt(shop.ID, 10)
 	if err := s.cache.Del(ctx, cacheKey); err != nil {
-		logger.Warnf("删除店铺缓存失败, id=%d, err=%v", shop.ID, err)
+		utils.Log.Warn("删除店铺缓存失败", "shopId", shop.ID, "err", err)
+	}
+	// GEO 缓存失效：旧类型必清，类型变更时新类型也要清
+	s.invalidateShopGeo(ctx, oldTypeID)
+	if shop.TypeID != nil && (oldTypeID == nil || *oldTypeID != *shop.TypeID) {
+		s.invalidateShopGeo(ctx, shop.TypeID)
 	}
 	return nil
 }
 
-func (s *ShopService) ByType(ctx context.Context, typeID int64, current int) ([]model.Shop, error) {
-	shops := make([]model.Shop, 0)
-	err := s.db.WithContext(ctx).
-		Where("type_id = ?", typeID).
-		Offset((current - 1) * utils.DefaultPageSize).
-		Limit(utils.DefaultPageSize).
-		Find(&shops).Error
-	return shops, err
+// loadShopGeo 将指定类型商铺的经纬度预热进 Redis GEO。
+// key = shop:geo:{typeId}，member = shopId（区分不同商铺），坐标 = (经度 x, 纬度 y)。
+func (s *ShopService) loadShopGeo(ctx context.Context, typeID int64) error {
+	key := utils.ShopGeoKeyPrefix + strconv.FormatInt(typeID, 10)
+
+	// 已加载则跳过
+	exists, err := s.cache.Exists(ctx, key)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+
+	var shops []model.Shop
+	if err := s.db.WithContext(ctx).Where("type_id = ?", typeID).Find(&shops).Error; err != nil {
+		return err
+	}
+
+	locations := make([]*redis.GeoLocation, 0, len(shops))
+	for _, shop := range shops {
+		if shop.X == nil || shop.Y == nil {
+			continue
+		}
+		locations = append(locations, &redis.GeoLocation{
+			Name:      strconv.FormatInt(shop.ID, 10),
+			Longitude: *shop.X,
+			Latitude:  *shop.Y,
+		})
+	}
+	if len(locations) == 0 {
+		return nil
+	}
+	return s.cache.Client().GeoAdd(ctx, key, locations...).Err()
+}
+
+// ByType 按类型分页查询商铺。
+// 传入 x、y 时，基于 Redis GEO 按距离升序查询附近商铺；否则走普通数据库分页。
+func (s *ShopService) ByType(ctx context.Context, typeID int64, current int, x, y *float64) ([]model.Shop, error) {
+	// 未传坐标 → 普通数据库分页
+	if x == nil || y == nil {
+		shops := make([]model.Shop, 0)
+		err := s.db.WithContext(ctx).
+			Where("type_id = ?", typeID).
+			Offset((current - 1) * utils.DefaultPageSize).
+			Limit(utils.DefaultPageSize).
+			Find(&shops).Error
+		return shops, err
+	}
+
+	// 1. 查询前先把该类型商铺的 geo 信息预热进 Redis
+	if err := s.loadShopGeo(ctx, typeID); err != nil {
+		return nil, err
+	}
+
+	// 2. 计算分页区间
+	from := (current - 1) * utils.DefaultPageSize
+	end := current * utils.DefaultPageSize
+
+	// 3. GEO 查询：以 (x,y) 为圆心、5km 为半径，按距离升序取前 end 个
+	key := utils.ShopGeoKeyPrefix + strconv.FormatInt(typeID, 10)
+	locations, err := s.cache.Client().GeoRadius(ctx, key, *x, *y, &redis.GeoRadiusQuery{
+		Radius:   shopGeoRadiusMeters,
+		Unit:     "m",
+		WithDist: true,
+		Sort:     "ASC",
+		Count:    end,
+	}).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(locations) <= from {
+		return make([]model.Shop, 0), nil
+	}
+	locations = locations[from:]
+
+	// 4. 解析 shopId 与距离
+	ids := make([]int64, 0, len(locations))
+	distMap := make(map[int64]float64, len(locations))
+	for _, loc := range locations {
+		id, err := strconv.ParseInt(loc.Name, 10, 64)
+		if err != nil {
+			continue
+		}
+		ids = append(ids, id)
+		distMap[id] = loc.Dist
+	}
+
+	// 5. 按 id 批量查询商铺，并保持距离升序
+	var shops []model.Shop
+	if err := s.db.WithContext(ctx).Where("id IN ?", ids).Find(&shops).Error; err != nil {
+		return nil, err
+	}
+	shopMap := make(map[int64]model.Shop, len(shops))
+	for _, shop := range shops {
+		shopMap[shop.ID] = shop
+	}
+	ordered := make([]model.Shop, 0, len(ids))
+	for _, id := range ids {
+		shop, ok := shopMap[id]
+		if !ok {
+			continue
+		}
+		d := distMap[id]
+		shop.Distance = &d
+		ordered = append(ordered, shop)
+	}
+	return ordered, nil
 }
 
 func (s *ShopService) ByName(ctx context.Context, name string, current int) ([]model.Shop, error) {

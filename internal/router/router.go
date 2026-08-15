@@ -1,7 +1,6 @@
-﻿package router
+package router
 
 import (
-	"log"
 	"net/http"
 	"time"
 
@@ -25,7 +24,7 @@ type RouterBuilder struct {
 func NewRouterBuilder(h *handler.Handler, cache *utils.CacheUtil) *RouterBuilder {
 	engine := gin.New()
 	engine.Use(gin.Logger(), gin.CustomRecovery(func(c *gin.Context, recovered any) {
-		log.Printf("请求处理发生异常: %v", recovered)
+		utils.Log.Error("请求处理发生异常", "path", c.Request.URL.Path, "err", recovered)
 		c.AbortWithStatusJSON(http.StatusOK, dto.Fail("服务器异常"))
 	}))
 
@@ -60,7 +59,8 @@ func (rb *RouterBuilder) registerPublicRoutes() {
 	// 用户相关
 	public.POST("/user/code", rb.handlers.SendCode)
 	public.POST("/user/login", rb.handlers.Login)
-
+	public.GET("/user/:id", rb.handlers.UserById)
+	public.GET("/user/info/:id", rb.handlers.UserInfo)
 	// 店铺相关
 	public.GET("/shop/:id", rb.handlers.ShopByID)
 	public.GET("/shop/of/type", rb.handlers.ShopsByType)
@@ -75,6 +75,12 @@ func (rb *RouterBuilder) registerPublicRoutes() {
 	public.POST("/voucher/seckill", rb.handlers.CreateSeckillVoucher)
 	// 博客相关
 	public.GET("/blog/hot", rb.handlers.HotBlogs)
+	public.GET("/blog/:id", rb.handlers.BlogById)
+	public.GET("/blog/likes/:id", rb.handlers.LikedBlogUsers)
+	public.GET("/blog/of/user", rb.handlers.BlogsByUser)
+
+	// 关注相关
+	public.GET("/follow/or/not/:id", rb.handlers.FollowOrNot)
 }
 
 // registerAuthRoutes 注册需要登录的路由
@@ -85,22 +91,33 @@ func (rb *RouterBuilder) registerAuthRoutes() {
 	// 用户相关
 	user := auth.Group("/user")
 	{
-		user.GET("/info/:id", rb.handlers.UserInfo)
 		user.GET("/me", rb.handlers.UserMe)
+		user.POST("/logout", rb.handlers.Logout)
+		user.POST("/sign", rb.handlers.Sign)
+		user.GET("/sign/count", rb.handlers.SignCount)
 	}
 
+	// 关注相关
+	follow := auth.Group("/follow")
+	{
+		follow.PUT("/:id/true", rb.handlers.Follow)
+		follow.PUT("/:id/false", rb.handlers.UnFollow)
+		follow.GET("/common/:id", rb.handlers.Common)
+	}
 	// 博客相关
 	blog := auth.Group("/blog")
 	{
 		blog.POST("", rb.handlers.CreateBlog)
 		blog.PUT("/like/:id", rb.handlers.LikeBlog)
 		blog.GET("/of/me", rb.handlers.MyBlogs)
+		blog.GET("/of/follow", rb.handlers.BlogsOfFollow)
 	}
 
 	// 优惠券订单相关
 	voucherOrder := auth.Group("/voucher-order")
 	{
 		voucherOrder.POST("/seckill/:id", rb.handlers.SeckillVoucher)
+		voucherOrder.POST("/seckill/async/:id", rb.handlers.AsyncSecKillVoucher)
 	}
 
 	// 上传相关

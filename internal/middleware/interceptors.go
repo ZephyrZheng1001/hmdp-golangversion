@@ -1,4 +1,4 @@
-﻿package middleware
+package middleware
 
 import (
 	"gin_study/internal/dto"

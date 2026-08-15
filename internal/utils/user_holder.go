@@ -22,7 +22,3 @@ func GetUser(c *gin.Context) (dto.UserDTO, bool) {
 	user, ok := value.(dto.UserDTO)
 	return user, ok
 }
-
-func RemoveUser(c *gin.Context) {
-	c.Set(currentUserKey, nil)
-}

@@ -1,0 +1,24 @@
+# 轻点评服务配置文件
+# 加载优先级：代码默认值 < 本文件 < 环境变量（HMDP_* 前缀）
+
+server:
+  addr: ":8081" # HTTP 监听地址
+
+mysql:
+  dsn: "root:zephyr123@tcp(127.0.0.1:3306)/heimadianping?charset=utf8mb4&parseTime=True&loc=Local"
+
+redis:
+  addr: "localhost:6379"
+  password: "zephyr123"
+  db: 0
+
+session:
+  secret: "hmdp-secret-key" # Session 签名密钥，生产环境务必更换
+  max_conns: 10 # Redis Session 连接池上限
+
+upload:
+  image_dir: "../nginx-1.18.0/html/hmdp/imgs" # 笔记图片上传目录
+
+log:
+  level: "info" # debug / info / warn / error
+  format: "text" # text / json

@@ -70,3 +70,24 @@ func (h *Handler) SeckillVoucher(c *gin.Context) {
 	}
 	okResult(c, orderID)
 }
+
+func (h *Handler) AsyncSecKillVoucher(c *gin.Context) {
+	user, exists := middleware.CurrentUser(c)
+	if !exists {
+		c.JSON(200, dto.Fail("请先登录"))
+		return
+	}
+
+	voucherID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		parameterError(c)
+		return
+	}
+
+	orderID, err := h.services.Voucher.AsyncSecKillVoucher(c.Request.Context(), user.ID, voucherID)
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	okResult(c, orderID)
+}

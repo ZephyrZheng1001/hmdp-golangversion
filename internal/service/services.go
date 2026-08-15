@@ -1,13 +1,13 @@
-﻿package service
+package service
 
 import (
 	"context"
+	"fmt"
 	"gin_study/internal/model"
 	"gin_study/internal/utils"
 	"strconv"
 	"sync"
 
-	"github.com/bytedance/gopkg/util/logger"
 	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
@@ -18,6 +18,7 @@ type Services struct {
 	ShopType *ShopTypeService
 	Voucher  *VoucherService
 	Blog     *BlogService
+	Follow   *FollowService
 	Cache    *utils.CacheUtil
 }
 
@@ -28,7 +29,8 @@ func New(db *gorm.DB, rdb *redis.Client) *Services {
 		Shop:     &ShopService{db: db, cache: cache},
 		ShopType: &ShopTypeService{db: db, cache: cache},
 		Voucher:  &VoucherService{db: db, rdb: rdb, locks: sync.Map{}},
-		Blog:     &BlogService{db: db},
+		Blog:     &BlogService{db: db, rdb: rdb},
+		Follow:   &FollowService{db: db, rdb: rdb},
 		Cache:    cache,
 	}
 }
@@ -50,6 +52,26 @@ func InitBloomFilter(ctx context.Context, db *gorm.DB, cache *utils.CacheUtil) e
 		}
 	}
 
-	logger.Infof("布隆过滤器初始化完成，共添加 %d 个店铺ID", len(ids))
+	utils.Log.Info("布隆过滤器初始化完成", "shopCount", len(ids))
+	return nil
+}
+
+// InitSecKillVoucher2Redis 初始化秒杀券库存进redis中
+func InitSecKillVoucher2Redis(ctx context.Context, db *gorm.DB, rdb *redis.Client) error {
+	var vouchers []model.SeckillVoucher
+	if err := db.WithContext(ctx).Find(&vouchers).Error; err != nil {
+		return err
+	}
+
+	for _, v := range vouchers {
+		if v.Stock == nil || *v.Stock <= 0 {
+			continue
+		}
+		stockKey := fmt.Sprintf(utils.SeckillStockKeyPrefix+"%d", v.VoucherID)
+		if err := rdb.Set(ctx, stockKey, *v.Stock, 0).Err(); err != nil {
+			return err
+		}
+	}
+	utils.Log.Info("预热秒杀券信息成功", "voucherCount", len(vouchers))
 	return nil
 }

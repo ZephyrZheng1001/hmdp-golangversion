@@ -1,9 +1,8 @@
-﻿package main
+package main
 
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,28 +14,32 @@ import (
 	"gin_study/internal/handler"
 	"gin_study/internal/router"
 	"gin_study/internal/service"
+	"gin_study/internal/utils"
 
 	"github.com/gin-contrib/sessions/redis"
 )
 
 func main() {
 	cfg := config.Load()
+	utils.InitLogger(cfg.LogLevel, cfg.LogFormat)
 
 	db, err := database.OpenMySQL(cfg.MySQLDSN)
 	if err != nil {
-		log.Fatalf("连接 MySQL 失败: %v", err)
+		utils.Log.Error("连接 MySQL 失败", "err", err)
+		os.Exit(1)
 	}
 
 	rdb := database.OpenRedis(cfg)
 	defer func() {
 		if err := rdb.Close(); err != nil {
-			log.Printf("关闭 Redis 连接失败: %v", err)
+			utils.Log.Warn("关闭 Redis 连接失败", "err", err)
 		}
 	}()
 
-	store, err := redis.NewStore(10, "tcp", cfg.RedisAddr, "", cfg.RedisPassword, []byte("hmdp-secret-key"))
+	store, err := redis.NewStore(cfg.SessionMaxConn, "tcp", cfg.RedisAddr, "", cfg.RedisPassword, []byte(cfg.SessionSecret))
 	if err != nil {
-		log.Fatalf("初始化Session存储失败: %v", err)
+		utils.Log.Error("初始化Session存储失败", "err", err)
+		os.Exit(1)
 	}
 
 	services := service.New(db, rdb)
@@ -45,12 +48,19 @@ func main() {
 
 	// 初始化布隆过滤器
 	if err := service.InitBloomFilter(context.Background(), db, services.Cache); err != nil {
-		log.Printf("布隆过滤器初始化失败: %v", err)
+		utils.Log.Warn("布隆过滤器初始化失败", "err", err)
 	}
+
+	if err := service.InitSecKillVoucher2Redis(context.Background(), db, rdb); err != nil {
+		utils.Log.Warn("预热秒杀券信息失败", "err", err)
+	}
+
+	// 启动异步订单消费者
+	services.Voucher.StartAsyncOrderConsumer(context.Background())
 
 	serverErrors := make(chan error, 1)
 	go func() {
-		log.Printf("黑马点评服务已启动 http://localhost%s", cfg.ServerAddr)
+		utils.Log.Info("轻点评服务已启动", "addr", "http://localhost"+cfg.ServerAddr)
 		serverErrors <- server.ListenAndServe()
 	}()
 
@@ -59,7 +69,8 @@ func main() {
 	select {
 	case err := <-serverErrors:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("HTTP 服务异常退出: %v", err)
+			utils.Log.Error("HTTP 服务异常退出", "err", err)
+			os.Exit(1)
 		}
 	case <-stop:
 	}
@@ -67,6 +78,6 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
-		log.Printf("HTTP 服务关闭失败: %v", err)
+		utils.Log.Warn("HTTP 服务关闭失败", "err", err)
 	}
 }

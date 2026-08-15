@@ -56,7 +56,25 @@ func (h *Handler) ShopsByType(c *gin.Context) {
 	if !ok {
 		return
 	}
-	shops, err := h.services.Shop.ByType(c.Request.Context(), typeID, current)
+	// 可选坐标参数：传入则基于 GEO 查询附近商铺
+	var x, y *float64
+	if v := c.Query("x"); v != "" {
+		xv, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			parameterError(c)
+			return
+		}
+		x = &xv
+	}
+	if v := c.Query("y"); v != "" {
+		yv, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			parameterError(c)
+			return
+		}
+		y = &yv
+	}
+	shops, err := h.services.Shop.ByType(c.Request.Context(), typeID, current, x, y)
 	if err != nil {
 		serverError(c, err)
 		return

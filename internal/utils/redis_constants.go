@@ -8,7 +8,6 @@ const (
 	LoginUserKeyPrefix     = "login:token:"
 	LoginUserTTL           = 30 * time.Minute
 	CacheNullTTL           = 2 * time.Minute
-	CacheShopTTL           = 30 * time.Minute
 	CacheShopKeyPrefix     = "cache:shop:"
 	LockShopKeyPrefix      = "lock:shop:"
 	LockShopTTL            = 10 * time.Second
@@ -21,6 +20,4 @@ const (
 	UserSignKeyPrefix      = "sign:"
 	// BloomFilterShopKey 布隆过滤器
 	BloomFilterShopKey = "bloom:shop:ids"
-	// 唯一ID左移位数
-	COUNTBIT = 32
 )

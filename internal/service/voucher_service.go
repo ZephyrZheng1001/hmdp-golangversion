@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"gin_study/internal/model"
+	"gin_study/internal/utils"
+	"strconv"
 	"sync"
 	"time"
 
@@ -168,16 +170,16 @@ func (s *VoucherService) startWatchDog(lockKey, lockID string, expireMs int64) {
 				// 使用 background context，避免被请求 context 影响
 				ok, err := s.renewExpiration(context.Background(), lockKey, lockID, expireMs)
 				if err != nil {
-					fmt.Printf("[WatchDog] 续期错误 | key=%s | err=%v\n", lockKey, err)
+					utils.Log.Warn("watchdog 续期错误", "key", lockKey, "err", err)
 					return
 				}
 				if !ok {
-					fmt.Printf("[WatchDog] 续期停止，锁已不存在 | key=%s\n", lockKey)
+					utils.Log.Warn("watchdog 续期停止，锁已不存在", "key", lockKey)
 					return
 				}
-				fmt.Printf("[WatchDog] 续期成功 | key=%s\n", lockKey)
+				utils.Log.Debug("watchdog 续期成功", "key", lockKey)
 			case <-holder.stopChan:
-				fmt.Printf("[WatchDog] 收到停止信号 | key=%s\n", lockKey)
+				utils.Log.Debug("watchdog 收到停止信号", "key", lockKey)
 				return
 			}
 		}
@@ -271,6 +273,155 @@ func (s *VoucherService) ByShop(ctx context.Context, shopID int64) ([]model.Vouc
 	return vouchers, err
 }
 
+// AsyncSecKillVoucher 异步秒杀：Redis Lua原子脚本预扣库存 + 异步下单
+// 返回 0=成功（已放入异步队列）, 1=库存不足, 2=重复下单
+func (s *VoucherService) AsyncSecKillVoucher(ctx context.Context, userID int64, voucherID int64) (int64, error) {
+	// 1. 执行Lua脚本：原子判断库存、一人一单、扣库存、记录用户
+	script := `
+local stockKey = KEYS[1]
+local orderSetKey = KEYS[2]
+local userId = ARGV[1]
+local voucherId = ARGV[2]
+
+-- 判断库存
+local stock = redis.call("get", stockKey)
+if stock == false or tonumber(stock) <= 0 then
+    return 1
+end
+
+-- 判断用户是否已下单
+local exists = redis.call("sismember", orderSetKey, userId)
+if exists == 1 then
+    return 2
+end
+
+-- 扣减库存
+redis.call("decr", stockKey)
+
+-- 将用户存入已下单集合
+redis.call("sadd", orderSetKey, userId)
+
+return 0
+`
+	stockKey := fmt.Sprintf(utils.SeckillStockKeyPrefix+"%d", voucherID)
+	orderSetKey := fmt.Sprintf("seckill:order:set:%d", voucherID)
+
+	result, err := s.rdb.Eval(ctx, script, []string{stockKey, orderSetKey}, userID, voucherID).Result()
+	if err != nil {
+		return 0, err
+	}
+
+	code := result.(int64)
+	if code == 1 {
+		return 0, errors.New("库存不足")
+	}
+	if code == 2 {
+		return 0, errors.New("不能重复下单")
+	}
+
+	// 2. 生成订单ID，放入异步队列（Redis Stream）
+	orderID := utils.GenerateOrderID(userID)
+	streamKey := "stream:orders"
+	msg := map[string]interface{}{
+		"orderId":   orderID,
+		"userId":    userID,
+		"voucherId": voucherID,
+	}
+	if err := s.rdb.XAdd(ctx, &redis.XAddArgs{
+		Stream: streamKey,
+		Values: msg,
+	}).Err(); err != nil {
+		// 队列写入失败，回滚Redis库存和下单记录
+		s.rdb.Incr(ctx, stockKey)
+		s.rdb.SRem(ctx, orderSetKey, userID)
+		return 0, fmt.Errorf("异步队列写入失败: %w", err)
+	}
+
+	return orderID, nil
+}
+
+// StartAsyncOrderConsumer 启动异步订单消费者（后台协程）
+func (s *VoucherService) StartAsyncOrderConsumer(ctx context.Context) {
+	go s.consumeOrderStream(ctx)
+}
+
+func (s *VoucherService) consumeOrderStream(ctx context.Context) {
+	streamKey := "stream:orders"
+	groupName := "order-consumers"
+	consumerName := "consumer-" + uuid.New().String()
+
+	// 创建消费者组（如果不存在）
+	_ = s.rdb.XGroupCreateMkStream(ctx, streamKey, groupName, "0").Err()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		// 读取消息（阻塞5秒）
+		streams, err := s.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group:    groupName,
+			Consumer: consumerName,
+			Streams:  []string{streamKey, ">"},
+			Count:    10,
+			Block:    5 * time.Second,
+		}).Result()
+		if err != nil {
+			if err != redis.Nil {
+				utils.Log.Warn("异步消费者读取Stream失败", "err", err)
+			}
+			continue
+		}
+
+		for _, stream := range streams {
+			for _, msg := range stream.Messages {
+				orderIDStr := msg.Values["orderId"].(string)
+				userID, _ := strconv.ParseInt(msg.Values["userId"].(string), 10, 64)
+				voucherID, _ := strconv.ParseInt(msg.Values["voucherId"].(string), 10, 64)
+				orderID, _ := strconv.ParseInt(orderIDStr, 10, 64)
+
+				// 同步写入数据库
+				if err := s.createOrderInDB(ctx, orderID, userID, voucherID); err != nil {
+					utils.Log.Warn("异步消费者创建订单失败", "orderId", orderIDStr, "err", err)
+					// 可以选择重试或放入死信队列
+					continue
+				}
+
+				// 确认消息
+				s.rdb.XAck(ctx, streamKey, groupName, msg.ID)
+				utils.Log.Info("异步消费者订单创建成功", "orderId", orderIDStr)
+			}
+		}
+	}
+}
+
+func (s *VoucherService) createOrderInDB(ctx context.Context, orderID, userID, voucherID int64) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 扣减DB库存
+		result := tx.Model(&model.SeckillVoucher{}).
+			Where("voucher_id = ? AND stock > 0", voucherID).
+			UpdateColumn("stock", gorm.Expr("stock - 1"))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return errors.New("DB库存不足")
+		}
+
+		// 创建订单
+		order := model.VoucherOrder{
+			ID:        orderID,
+			UserID:    userID,
+			VoucherID: voucherID,
+			PayType:   1,
+			Status:    1,
+		}
+		return tx.Create(&order).Error
+	})
+}
+
 // SeckillVoucher 执行秒杀：Redis分布式锁 + 一人一单 + 原子扣库存 + 创建订单
 func (s *VoucherService) SeckillVoucher(ctx context.Context, userID int64, voucherID int64) (int64, error) {
 	// 获取Redis分布式锁（可重入，带阻塞等待）
@@ -282,7 +433,7 @@ func (s *VoucherService) SeckillVoucher(ctx context.Context, userID int64, vouch
 		// 释放锁（Lua脚本保证原子性）
 		if releaseErr := s.ReleaseUserLock(ctx, userID, voucherID, lockValue); releaseErr != nil {
 			// 释放失败只记录日志，不影响业务结果（锁会自动过期）
-			fmt.Printf("释放分布式锁失败: %v\n", releaseErr)
+			utils.Log.Warn("释放分布式锁失败", "err", releaseErr)
 		}
 	}()
 
@@ -303,7 +454,7 @@ func (s *VoucherService) SeckillVoucher(ctx context.Context, userID int64, vouch
 
 	// 事务：一人一单校验 + 原子扣库存 + 创建订单
 	// 此时已持有Redis锁，同一用户的请求串行，一人一单天然满足
-	var orderID int64
+	orderID := utils.GenerateOrderID(userID)
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 一人一单校验（在用户锁内，不会有并发问题）
 		var count int64

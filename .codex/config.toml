@@ -1,4 +1,0 @@
-[mcp_servers]
-
-[mcp_servers.vibearound]
-url = "http://127.0.0.1:12358/va/mcp?token=1b4aaf68c59bb3a91f5bac4d0f6531ddfb11f9a9ce27c2341ad4b3c724fe09da"
